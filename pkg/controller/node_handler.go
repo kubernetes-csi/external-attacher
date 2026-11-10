@@ -26,6 +26,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/external-attacher/v4/pkg/attacher"
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
@@ -38,6 +39,7 @@ import (
 	storageinformers "k8s.io/client-go/informers/storage/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 )
 
@@ -50,6 +52,7 @@ type nodeCSIHandler struct {
 	driverName string
 	client     kubernetes.Interface
 	provider   attacher.NodeInfoProvider
+	recorder   record.EventRecorder
 
 	resolver  volumeSourceResolver
 	vaIndexer cache.TypedIndexer[*storagev1.VolumeAttachment]
@@ -62,6 +65,7 @@ func NewNodeCSIHandler(
 	driverName string,
 	client kubernetes.Interface,
 	provider attacher.NodeInfoProvider,
+	recorder record.EventRecorder,
 	vaInformer storageinformers.VolumeAttachmentIndexInformer,
 	pvInformer coreinformers.PersistentVolumeInformer,
 	translator AttacherCSITranslator,
@@ -78,6 +82,7 @@ func NewNodeCSIHandler(
 		driverName: driverName,
 		client:     client,
 		provider:   provider,
+		recorder:   recorder,
 		vaIndexer:  vaInformer.GetTypedIndexer(),
 		synced:     []cache.InformerSynced{vaInformer.HasSynced, pvInformer.Informer().HasSynced},
 		resolver: volumeSourceResolver{
@@ -215,7 +220,23 @@ func (h *nodeCSIHandler) SyncNode(ctx context.Context, csiNode *storagev1.CSINod
 		return fmt.Errorf("apply CSINode: %w", err)
 	}
 	logger.V(3).Info("CSI driver applied", "driver", driver)
+	reason := "CSINodeInfoUpdated"
+	verb := "Updated"
+	if curDriver == nil {
+		reason = "CSINodeRegistered"
+		verb = "Registered"
+	}
+	h.recorder.Eventf(csiNode, corev1.EventTypeNormal, reason,
+		"%s CSINode driver %q: %s", verb, h.driverName, describeDriver(driver))
 	return nil
+}
+
+func describeDriver(driver *storagev1.CSINodeDriver) string {
+	count := "unlimited"
+	if driver.Allocatable != nil && driver.Allocatable.Count != nil {
+		count = fmt.Sprintf("%d", *driver.Allocatable.Count)
+	}
+	return fmt.Sprintf("nodeID=%q, topologyKeys=%v, allocatableCount=%s", driver.NodeID, driver.TopologyKeys, count)
 }
 
 func (h *nodeCSIHandler) queryNodeInfo(ctx context.Context, logger klog.Logger, nodeName string, driver *storagev1.CSINodeDriver) (
