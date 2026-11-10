@@ -95,6 +95,8 @@ func newSecretTestEnv(t *testing.T, ttl time.Duration, objects ...runtime.Object
 		factory.Storage().V1().CSINodes().Lister(),
 		factory.Storage().V1().VolumeAttachments().Lister(),
 		&timeout, true, false, csitranslator.New(), defaultFSType,
+		nil, /* no ControllerGetNodeInfo integration */
+		nil,
 		newTestSecretCache(e.client, ttl)).(*csiHandler)
 	return e
 }

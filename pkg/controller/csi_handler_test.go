@@ -82,6 +82,8 @@ func csiHandlerFactory(client kubernetes.Interface, informerFactory informers.Sh
 		false, /* does not support SINGLE_NODE_MULTI_WRITER access mode */
 		csitranslator.New(),
 		defaultFSType,
+		nil, /* no ControllerGetNodeInfo integration */
+		nil,
 		newTestSecretCache(client, 0),
 	)
 }
@@ -100,6 +102,8 @@ func csiHandlerFactoryNoReadOnly(client kubernetes.Interface, informerFactory in
 		false, /* does not support SINGLE_NODE_MULTI_WRITER access mode */
 		csitranslator.New(),
 		defaultFSType,
+		nil, /* no ControllerGetNodeInfo integration */
+		nil,
 		newTestSecretCache(client, 0),
 	)
 }
@@ -1796,6 +1800,8 @@ func newReconcileTestHandler(t *testing.T, translator AttacherCSITranslator, lis
 		false, /* does not support SINGLE_NODE_MULTI_WRITER access mode */
 		translator,
 		defaultFSType,
+		nil, /* no ControllerGetNodeInfo integration */
+		nil,
 		newTestSecretCache(client, 0),
 	).(*csiHandler)
 	h.Init(workqueue.NewTypedRateLimitingQueue[string](workqueue.DefaultTypedControllerRateLimiter[string]()), nil)
