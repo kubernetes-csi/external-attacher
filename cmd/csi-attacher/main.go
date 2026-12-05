@@ -49,6 +49,7 @@ import (
 	"github.com/kubernetes-csi/csi-lib-utils/leaderelection"
 	"github.com/kubernetes-csi/csi-lib-utils/metrics"
 	"github.com/kubernetes-csi/csi-lib-utils/rpc"
+	"github.com/kubernetes-csi/csi-lib-utils/secretcache"
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
 	"github.com/kubernetes-csi/external-attacher/v4/pkg/attacher"
 	"github.com/kubernetes-csi/external-attacher/v4/pkg/controller"
@@ -72,6 +73,9 @@ var (
 	maxEntries         = flag.Int("max-entries", 0, "Max entries per each page in volume lister call, 0 means no limit.")
 
 	defaultFSType = flag.String("default-fstype", "", "The default filesystem type of the volume to publish. Defaults to empty string")
+
+	secretCacheTTL        = flag.Duration("secret-cache-ttl", 0, "How long the data of the Secrets holding ControllerPublish credentials is cached. An entry expires this long after it was read (use does not extend it). Rotated or deleted Secrets are noticed by then, or earlier, possibly after several attempts, when the CSI driver refuses the cached credentials (gRPC Unauthenticated or PermissionDenied). Must not be negative. 0 disables the cache, every attach and detach then reads its Secret from the API server.")
+	secretCacheMaxEntries = flag.Int("secret-cache-max-entries", 128, "Maximum number of Secrets held by the cache enabled with --secret-cache-ttl. When the cache is full, the least recently used Secret is evicted. Ignored when --secret-cache-ttl is 0, must be at least 1 otherwise.")
 
 	reconcileSync = flag.Duration("reconcile-sync", 1*time.Minute, "Resync interval of the VolumeAttachment reconciler.")
 
@@ -132,6 +136,15 @@ func main() {
 
 	if *workerThreads == 0 {
 		logger.Error(nil, "Option -worker-threads must be greater than zero")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
+	if *secretCacheTTL < 0 {
+		logger.Error(nil, "Option --secret-cache-ttl must not be negative")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+	if *secretCacheTTL > 0 && *secretCacheMaxEntries < 1 {
+		logger.Error(nil, "Option --secret-cache-max-entries must be at least 1 when --secret-cache-ttl is set")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 
@@ -240,6 +253,11 @@ func main() {
 			csiNodeLister := factory.Storage().V1().CSINodes().Lister()
 			volAttacher := attacher.NewAttacher(csiConn)
 			CSIVolumeLister := attacher.NewVolumeLister(csiConn, *maxEntries)
+			secretCache, err := secretcache.New(ctx, clientset, *secretCacheTTL, *secretCacheMaxEntries)
+			if err != nil {
+				logger.Error(err, "Failed to create the Secret cache")
+				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			}
 			handler = controller.NewCSIHandler(
 				clientset,
 				csiAttacher,
@@ -253,6 +271,7 @@ func main() {
 				supportsSingleNodeMultiWriter,
 				csitrans.New(),
 				*defaultFSType,
+				secretCache,
 			)
 			logger.V(2).Info("CSI driver supports ControllerPublishUnpublish, using real CSI handler")
 		} else {

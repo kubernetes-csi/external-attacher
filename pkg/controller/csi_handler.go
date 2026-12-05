@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,8 +27,10 @@ import (
 	"time"
 
 	"github.com/kubernetes-csi/csi-lib-utils/connection"
+	"github.com/kubernetes-csi/csi-lib-utils/secretcache"
 	"github.com/kubernetes-csi/external-attacher/v4/pkg/attacher"
 	"github.com/kubernetes-csi/external-attacher/v4/pkg/features"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
@@ -63,6 +66,7 @@ var _ VolumeLister = &attacher.CSIVolumeLister{}
 // before deletion.
 type csiHandler struct {
 	client                        kubernetes.Interface
+	secretCache                   *secretcache.Cache
 	attacherName                  string
 	attacher                      attacher.Attacher
 	CSIVolumeLister               VolumeLister
@@ -94,10 +98,12 @@ func NewCSIHandler(
 	supportsPublishReadOnly bool,
 	supportsSingleNodeMultiWriter bool,
 	translator AttacherCSITranslator,
-	defaultFSType string) Handler {
+	defaultFSType string,
+	secretCache *secretcache.Cache) Handler {
 
 	return &csiHandler{
 		client:                        client,
+		secretCache:                   secretCache,
 		attacherName:                  attacherName,
 		attacher:                      attacher,
 		CSIVolumeLister:               CSIVolumeLister,
@@ -527,6 +533,7 @@ func (h *csiHandler) csiAttach(ctx context.Context, va *storage.VolumeAttachment
 	// issue Detach to be sure the volume is really detached.
 	publishInfo, _, err := h.attacher.Attach(ctx, volumeHandle, readOnly, nodeID, volumeCapabilities, attributes, secrets)
 	if err != nil {
+		h.invalidateIfRefused(logger, err, csiSource.ControllerPublishSecretRef, secrets)
 		return va, nil, err
 	}
 
@@ -587,6 +594,7 @@ func (h *csiHandler) csiDetach(ctx context.Context, va *storage.VolumeAttachment
 	defer cancel()
 	err = h.attacher.Detach(ctx, volumeHandle, nodeID, secrets)
 	if err != nil {
+		h.invalidateIfRefused(logger, err, csiSource.ControllerPublishSecretRef, secrets)
 		// The volume may not be fully detached. Save the error and try again
 		// after backoff.
 		return va, err
@@ -730,16 +738,34 @@ func (h *csiHandler) getCredentialsFromPV(ctx context.Context, csiSource *v1.CSI
 		return nil, nil
 	}
 
-	secret, err := h.client.CoreV1().Secrets(secretRef.Namespace).Get(ctx, secretRef.Name, metav1.GetOptions{})
+	credentials, err := h.secretCache.Get(ctx, secretRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load secret \"%s/%s\": %s", secretRef.Namespace, secretRef.Name, err)
-	}
-	credentials := map[string]string{}
-	for key, value := range secret.Data {
-		credentials[key] = string(value)
+		// The message ends up in the VolumeAttachment status: show the API error without the cache's prefix.
+		return nil, fmt.Errorf("failed to load secret \"%s/%s\": %w", secretRef.Namespace, secretRef.Name, cmp.Or(errors.Unwrap(err), err))
 	}
 
 	return credentials, nil
+}
+
+// isCredentialsRefused reports whether err from ControllerPublishVolume or ControllerUnpublishVolume
+// shows that the driver refused the credentials in the request. Keep this set small: each match
+// can cost an API read on the next Get.
+func isCredentialsRefused(err error) bool {
+	switch status.Code(err) {
+	case codes.Unauthenticated, codes.PermissionDenied:
+		return true
+	}
+	return false
+}
+
+// invalidateIfRefused asks the cache to drop its copy of the Secret after the driver refused the
+// credentials. The copy is dropped only if it still equals used (the map sent to the driver).
+func (h *csiHandler) invalidateIfRefused(logger klog.Logger, err error, ref *v1.SecretReference, used map[string]string) {
+	if ref == nil || !isCredentialsRefused(err) {
+		return
+	}
+	logger.V(2).Info("Driver refused the credentials, dropping any cached copy of the Secret", "secret", klog.KRef(ref.Namespace, ref.Name), "code", status.Code(err))
+	h.secretCache.Invalidate(ref, used)
 }
 
 // getNodeID finds node ID from CSINode API object. If caller wants, it can find
