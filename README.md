@@ -79,6 +79,10 @@ Note that the external-attacher does not scale with more replicas. Only one exte
 
 * `--kube-api-burst`: The number of requests to the Kubernetes API server, exceeding the QPS, that can be sent at any given time. Defaults to `10`.
 
+* `--secret-cache-ttl <duration>`: How long the data of the Secrets holding ControllerPublish credentials is cached, so that many volumes sharing one Secret do not each read it from the API server. An entry expires this long after it was read (use does not extend it). A rotated or deleted Secret is noticed by then, or earlier, possibly after several attempts, when the CSI driver refuses the cached credentials (gRPC `Unauthenticated` or `PermissionDenied`). Expired credentials are not used again, but can stay in memory until the Secret is next read or the cache evicts them. Defaults to `0`, which disables the cache.
+
+* `--secret-cache-max-entries <num>`: Maximum number of Secrets held by the cache. When the cache is full, the least recently used Secret is evicted. Ignored when `--secret-cache-ttl` is `0`, must be at least `1` otherwise. Defaults to `128`.
+
 * `--leader-election-lease-duration <duration>`: Duration, in seconds, that non-leader candidates will wait to force acquire leadership. Defaults to 15 seconds.
 
 * `--leader-election-renew-deadline <duration>`: Duration, in seconds, that the acting leader will retry refreshing leadership before giving up. Defaults to 10 seconds.
