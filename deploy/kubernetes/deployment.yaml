@@ -14,7 +14,6 @@ spec:
   ports:
     - name: dummy
       port: 12345
-
 ---
 kind: Deployment
 apiVersion: apps/v1
@@ -30,7 +29,7 @@ spec:
       labels:
         external-attacher: mock-driver
     spec:
-      serviceAccount: csi-attacher
+      serviceAccountName: csi-attacher
       containers:
         - name: csi-attacher
           image: registry.k8s.io/k8s-staging-sig-storage/csi-attacher:v3.5.0
@@ -71,7 +70,6 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
-
       volumes:
         - name: socket-dir
           emptyDir:
