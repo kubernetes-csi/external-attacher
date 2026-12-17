@@ -32,6 +32,7 @@ The following table reflects the head of this branch.
 | ------------- | ------- | ------- | --------------------------------------------------------------------------------------------- |
 | CSIMigration*     | GA      | On      | [Migrating in-tree volume plugins to CSI](https://kubernetes.io/docs/concepts/storage/volumes/#csi-migration). |
 | ReadWriteOncePod* | Alpha   | Off     | [Single pod access mode for PersistentVolumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes). |
+| CSIControllerGetNodeInfo | Alpha | Off | [Controller-side node information](https://kubernetes.io/docs/concepts/storage/storage-limits/#controller-side-node-information). |
 
 *) There is no special feature gate for this feature. It is enabled by turning on the corresponding features in Kubernetes.
 
@@ -59,9 +60,13 @@ Note that the external-attacher does not scale with more replicas. Only one exte
 
 * `--leader-election-namespace <namespace>`: Namespace where the external-attacher runs and where leader election object will be created. It is recommended that this parameter is populated from Kubernetes DownwardAPI.
 
-* `--timeout <duration>`: Timeout of all calls to CSI driver. It should be set to value that accommodates majority of `ControllerPublish` and `ControllerUnpublish` calls. See [CSI error and timeout handling](#csi-error-and-timeout-handling) for details. 15 seconds is used by default.
+* `--timeout <duration>`: Timeout for CSI calls such as `ControllerPublish` and `ControllerUnpublish`. Defaults to 15 seconds. See [CSI error and timeout handling](#csi-error-and-timeout-handling) for details.
 
 * `--worker-threads`: The number of goroutines for processing VolumeAttachments. 10 workers is used by default.
+
+* `--node-timeout <duration>`: Timeout for `ControllerGetNodeInfo` calls. Defaults to 1 minute.
+
+* `--node-worker-threads`: Number of workers for controller-side node registration and refresh. Defaults to 10.
 
 * `--max-entries`: The max number of entries per page for processing ListVolumes. 0 means no limit and it is the default value.
 
@@ -107,10 +112,11 @@ Note that the external-attacher does not scale with more replicas. Only one exte
 
 ### CSI error and timeout handling
 
-The external-attacher invokes all gRPC calls to CSI driver with timeout provided by `--timeout` command line argument (15 seconds by default).
+The external-attacher uses `--timeout` (15 seconds by default) for attach and detach calls. `ControllerGetNodeInfo` uses a separate `--node-timeout` (1 minute by default).
 
 * `ControllerPublish`: The call might have timed out just before the driver attached a volume and was sending a response. From that reason, timeouts from `ControllerPublish` is considered as "*volume may be attached*" or "*volume is being attached in the background*." The external-attacher will re-try calling `ControllerPublish` after exponential backoff until it gets either successful response or final (non-timeout) error that the volume cannot be attached.
 * `ControllerUnpublish`: This is similar to `ControllerPublish`, The external-attacher will re-try calling `ControllerUnpublish` with exponential backoff after timeout until it gets either successful response or a final error that the volume cannot be detached.
+* `ControllerGetNodeInfo`: The external-attacher retries failed registrations with exponential backoff. If a refresh fails, it waits for the next scheduled refresh or `ResourceExhausted` response from `ControllerPublishVolume`.
 * `Probe`: The external-attacher re-tries calling Probe until the driver reports it's ready. It re-tries also when it receives timeout from `Probe` call. The external-attacher has no limit of retries. It is expected that ReadinessProbe on the driver container will catch case when the driver takes too long time to get ready.
 * `GetPluginInfo`, `GetPluginCapabilitiesRequest`, `ControllerGetCapabilities`: The external-attacher expects that these calls are quick and does not retry them on any error, including timeout. Instead, it assumes that the driver is faulty and exits. Note that Kubernetes will likely start a new attacher container and it will start with `Probe` call.
 
