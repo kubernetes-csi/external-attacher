@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	jsonpatch "github.com/evanphx/json-patch"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
@@ -298,7 +299,7 @@ func TestAddFinalizerPatch(t *testing.T) {
 			name:       "add to existing finalizers preserves others",
 			finalizers: []string{"external-provisioner.volume.kubernetes.io/finalizer", "kubernetes.io/pv-protection"},
 			finalizer:  "external-attacher/ebs-csi-aws-com",
-			wantPatch:  `[{"op":"add","path":"/metadata/finalizers/-","value":"external-attacher/ebs-csi-aws-com"}]`,
+			wantPatch:  `[{"op":"test","path":"/metadata/finalizers","value":["external-provisioner.volume.kubernetes.io/finalizer","kubernetes.io/pv-protection"]},{"op":"add","path":"/metadata/finalizers/-","value":"external-attacher/ebs-csi-aws-com"}]`,
 		},
 	}
 
@@ -312,6 +313,28 @@ func TestAddFinalizerPatch(t *testing.T) {
 				t.Errorf("addFinalizerPatch() =\n  %s\nwant:\n  %s", string(got), tt.wantPatch)
 			}
 		})
+	}
+}
+
+func TestAddFinalizerPatchStaleCopy(t *testing.T) {
+	const fin = "external-attacher/ebs-csi-aws-com"
+	stale := []string{"kubernetes.io/pv-protection"}
+	p, err := addFinalizerPatch(stale, fin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := jsonpatch.DecodePatch(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two workers send the patch built from the same stale copy.
+	live, err := patch.Apply([]byte(`{"metadata":{"finalizers":["kubernetes.io/pv-protection"]}}`))
+	if err != nil {
+		t.Fatalf("first patch: %v", err)
+	}
+	if got, err := patch.Apply(live); err == nil {
+		t.Errorf("second patch succeeded, finalizers now %s", got)
 	}
 }
 
