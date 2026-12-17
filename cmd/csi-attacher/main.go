@@ -18,18 +18,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/server/signals"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	kubescheme "k8s.io/client-go/kubernetes/scheme"
+	tyscorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	utilflag "k8s.io/component-base/cli/flag"
 	"k8s.io/component-base/featuregate"
@@ -69,6 +75,8 @@ var (
 	retryIntervalStart = flag.Duration("retry-interval-start", time.Second, "Initial retry interval of failed provisioning or deletion. It doubles with each failure, up to retry-interval-max.")
 	retryIntervalMax   = flag.Duration("retry-interval-max", 5*time.Minute, "Maximum retry interval of failed provisioning or deletion.")
 	workerThreads      = flag.Uint("worker-threads", 10, "Number of attacher worker threads")
+	nodeWorkerThreads  = flag.Uint("node-worker-threads", 10, "Number of node worker threads")
+	nodeTimeout        = flag.Duration("node-timeout", 1*time.Minute, "Timeout for ControllerGetNodeInfo calls.")
 	maxEntries         = flag.Int("max-entries", 0, "Max entries per each page in volume lister call, 0 means no limit.")
 
 	defaultFSType = flag.String("default-fstype", "", "The default filesystem type of the volume to publish. Defaults to empty string")
@@ -137,6 +145,10 @@ func main() {
 		logger.Error(nil, "Option -worker-threads must be greater than zero")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
+	if *nodeWorkerThreads == 0 {
+		logger.Error(nil, "Option -node-worker-threads must be greater than zero")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
 
 	if *secretCacheTTL < 0 {
 		logger.Error(nil, "Option --secret-cache-ttl must not be negative")
@@ -160,6 +172,11 @@ func main() {
 	// Connect to CSI.
 	connection.SetMaxGRPCLogLength(*maxGRPCLogLength)
 	ctx := context.Background()
+
+	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
+	eventBroadcaster.StartRecordingToSink(&tyscorev1.EventSinkImpl{Interface: clientset.CoreV1().Events("")})
+	recorder := eventBroadcaster.NewRecorder(kubescheme.Scheme, corev1.EventSource{Component: "external-attacher"})
+
 	csiConn, err := connection.Connect(ctx, standardflags.Configuration.CSIAddress, metricsManager, connection.OnConnectionLoss(connection.ExitOnConnectionLoss()))
 	if err != nil {
 		logger.Error(err, "Failed to connect to the CSI driver", "csiAddress", standardflags.Configuration.CSIAddress)
@@ -230,55 +247,83 @@ func main() {
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 
-	var (
-		supportsAttach                    bool
-		supportsReadOnly                  bool
-		supportsListVolumesPublishedNodes bool
-		supportsSingleNodeMultiWriter     bool
-	)
-	if !supportsService {
-		handler = controller.NewTrivialHandler(clientset)
-		logger.V(2).Info("CSI driver does not support Plugin Controller Service, using trivial handler")
-	} else {
-		supportsAttach, supportsReadOnly, supportsListVolumesPublishedNodes, supportsSingleNodeMultiWriter, err = supportsControllerCapabilities(cancelationCtx, csiConn)
+	var caps rpc.ControllerCapabilitySet // nil unless queried
+	if supportsService {
+		caps, err = rpc.GetControllerCapabilities(cancelationCtx, csiConn)
 		if err != nil {
 			logger.Error(err, "Failed to controller capability check")
 			klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 		}
+	}
 
-		if supportsAttach {
-			pvLister := factory.Core().V1().PersistentVolumes().Lister()
-			vaLister := factory.Storage().V1().VolumeAttachments().Lister()
-			csiNodeLister := factory.Storage().V1().CSINodes().Lister()
-			volAttacher := attacher.NewAttacher(csiConn)
-			CSIVolumeLister := attacher.NewVolumeLister(csiConn, *maxEntries)
-			secretCache, err := secretcache.New(ctx, clientset, *secretCacheTTL, *secretCacheMaxEntries)
-			if err != nil {
-				logger.Error(err, "Failed to create the Secret cache")
+	// The VolumeAttachment handler reports into the controller-side node info flow,
+	// so create node handler and its controller first.
+	var (
+		nodeCtrl          *controller.NodeController
+		nodeInfoRecorder  controller.VolumeProcessingRecorder
+		nodeInfoRefresher controller.NodeInfoRefresher
+	)
+	if utilfeature.DefaultFeatureGate.Enabled(features.CSIControllerGetNodeInfo) {
+		csiNodes := factory.Storage().V1().CSINodes()
+		if reason := checkNodeInfoCapabilities(supportsService, caps); reason != nil {
+			logger.V(2).Info("Controller-side node info is unavailable", "reason", reason)
+			if err := controller.WatchUnsupportedNodeRegistrations(logger, csiNodes, recorder, csiAttacher, reason); err != nil {
+				logger.Error(err, "Cannot watch unsupported CSINode registrations")
 				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 			}
-			handler = controller.NewCSIHandler(
-				clientset,
-				csiAttacher,
-				volAttacher,
-				CSIVolumeLister,
-				pvLister,
-				csiNodeLister,
-				vaLister,
-				timeout,
-				supportsReadOnly,
-				supportsSingleNodeMultiWriter,
-				csitrans.New(),
-				*defaultFSType,
-				secretCache,
-			)
-			logger.V(2).Info("CSI driver supports ControllerPublishUnpublish, using real CSI handler")
 		} else {
-			handler = controller.NewTrivialHandler(clientset)
-			logger.V(2).Info("CSI driver does not support ControllerPublishUnpublish, using trivial handler")
+			h := controller.NewNodeCSIHandler(
+				csiAttacher,
+				clientset,
+				attacher.NewNodeInfoProvider(csiConn),
+				*nodeTimeout,
+				recorder,
+				factory.Storage().V1().VolumeAttachments().TypedInformer(),
+				factory.Core().V1().PersistentVolumes(),
+				translator,
+			)
+			nodeCtrl = controller.NewNodeController(
+				logger,
+				csiAttacher,
+				h,
+				recorder,
+				csiNodes,
+				factory.Storage().V1().CSIDrivers(),
+				workqueue.NewTypedItemExponentialFailureRateLimiter[string](*retryIntervalStart, *retryIntervalMax),
+			)
+			nodeInfoRecorder, nodeInfoRefresher = h, nodeCtrl
 		}
 	}
 
+	if caps[csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME] {
+		secretCache, err := secretcache.New(ctx, clientset, *secretCacheTTL, *secretCacheMaxEntries)
+		if err != nil {
+			logger.Error(err, "Failed to create the Secret cache")
+			klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+		}
+		handler = controller.NewCSIHandler(
+			clientset,
+			csiAttacher,
+			attacher.NewAttacher(csiConn),
+			attacher.NewVolumeLister(csiConn, *maxEntries),
+			factory.Core().V1().PersistentVolumes().Lister(),
+			factory.Storage().V1().CSINodes().Lister(),
+			factory.Storage().V1().VolumeAttachments().Lister(),
+			timeout,
+			caps[csi.ControllerServiceCapability_RPC_PUBLISH_READONLY],
+			caps[csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER],
+			translator,
+			*defaultFSType,
+			nodeInfoRecorder,
+			nodeInfoRefresher,
+			secretCache,
+		)
+		logger.V(2).Info("CSI driver supports ControllerPublishUnpublish, using real CSI handler")
+	} else {
+		handler = controller.NewTrivialHandler(clientset)
+	}
+
+	supportsListVolumesPublishedNodes := caps[csi.ControllerServiceCapability_RPC_LIST_VOLUMES] && caps[csi.ControllerServiceCapability_RPC_LIST_VOLUMES_PUBLISHED_NODES]
 	if supportsListVolumesPublishedNodes {
 		logger.V(2).Info("CSI driver supports list volumes published nodes. Using capability to reconcile volume attachment objects with actual backend state")
 	}
@@ -315,12 +360,24 @@ func main() {
 
 	run := func(ctx context.Context) {
 		if utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
+			var wg sync.WaitGroup
 			factory.StartWithContext(controllerCtx)
-			ctrl.Run(controllerCtx, int(*workerThreads))
+			wg.Go(func() {
+				ctrl.Run(controllerCtx, int(*workerThreads))
+			})
+			if nodeCtrl != nil {
+				wg.Go(func() {
+					nodeCtrl.Run(controllerCtx, int(*nodeWorkerThreads))
+				})
+			}
+			wg.Wait()
 			terminate()
 		} else {
 			factory.StartWithContext(ctx)
 			go ctrl.Run(ctx, int(*workerThreads))
+			if nodeCtrl != nil {
+				go nodeCtrl.Run(ctx, int(*nodeWorkerThreads))
+			}
 			<-ctx.Done()
 		}
 	}
@@ -336,17 +393,22 @@ func main() {
 	)
 }
 
-func supportsControllerCapabilities(ctx context.Context, csiConn *grpc.ClientConn) (bool, bool, bool, bool, error) {
-	caps, err := rpc.GetControllerCapabilities(ctx, csiConn)
-	if err != nil {
-		return false, false, false, false, err
+func checkNodeInfoCapabilities(supportsService bool, caps rpc.ControllerCapabilitySet) error {
+	switch {
+	case !supportsService:
+		return errors.New("CSI driver does not support Plugin Controller Service")
+	case !caps[csi.ControllerServiceCapability_RPC_GET_NODE_INFO]:
+		return errors.New("CSI driver does not advertise GET_NODE_INFO")
+	case !caps[csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME]:
+		// KEP-6011 excludes this case for lack of a use-case, not because the flow is
+		// known to break: VolumeAttachments are created from CSIDriver.Spec.AttachRequired
+		// alone and the trivial handler marks them attached, so volume accounting still
+		// sees them.
+		// TODO: verify that and revisit with the community if a driver needs it.
+		return errors.New("CSI driver advertises GET_NODE_INFO but not PUBLISH_UNPUBLISH_VOLUME")
+	default:
+		return nil
 	}
-
-	supportsControllerPublish := caps[csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME]
-	supportsPublishReadOnly := caps[csi.ControllerServiceCapability_RPC_PUBLISH_READONLY]
-	supportsListVolumesPublishedNodes := caps[csi.ControllerServiceCapability_RPC_LIST_VOLUMES] && caps[csi.ControllerServiceCapability_RPC_LIST_VOLUMES_PUBLISHED_NODES]
-	supportsSingleNodeMultiWriter := caps[csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER]
-	return supportsControllerPublish, supportsPublishReadOnly, supportsListVolumesPublishedNodes, supportsSingleNodeMultiWriter, nil
 }
 
 func supportsPluginControllerService(ctx context.Context, csiConn *grpc.ClientConn) (bool, error) {
