@@ -252,7 +252,9 @@ func addFinalizerPatch(existingFinalizers []string, finalizerName string) ([]byt
 			{Op: "replace", Path: "/metadata/finalizers", Value: []string{finalizerName}},
 		}
 	default:
+		// Without the test, two workers with the same stale copy both append the finalizer.
 		ops = []patchOp{
+			{Op: "test", Path: "/metadata/finalizers", Value: existingFinalizers},
 			{Op: "add", Path: "/metadata/finalizers/-", Value: finalizerName},
 		}
 	}
