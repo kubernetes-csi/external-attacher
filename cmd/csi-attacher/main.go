@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -320,15 +319,14 @@ func main() {
 
 	run := func(ctx context.Context) {
 		if utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
-			var wg sync.WaitGroup
 			factory.Start(shutdownHandler)
-			ctrl.Run(controllerCtx, int(*workerThreads), &wg)
-			wg.Wait()
+			ctrl.Run(controllerCtx, int(*workerThreads))
 			terminate()
 		} else {
 			stopCh := ctx.Done()
 			factory.Start(stopCh)
-			ctrl.Run(ctx, int(*workerThreads), nil)
+			go ctrl.Run(ctx, int(*workerThreads))
+			<-stopCh
 		}
 	}
 
